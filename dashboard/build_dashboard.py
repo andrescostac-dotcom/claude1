@@ -423,6 +423,7 @@ header.top { display: flex; align-items: center; justify-content: space-between;
 .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 20px 20px 18px; box-shadow: var(--shadow); }
 .panel h2 { font-family: "Bricolage Grotesque", sans-serif; font-size: 16px; font-weight: 700; margin: 0 0 4px; text-wrap: balance; }
 .panel .panel-sub { margin: 0 0 16px; color: var(--ink-muted); font-size: 12.5px; }
+.panel .subhead { font-family: "Bricolage Grotesque", sans-serif; font-size: 13.5px; font-weight: 700; margin: 22px 0 4px; }
 
 .bar-row { display: grid; grid-template-columns: 132px 1fr 52px; align-items: center; gap: 10px; padding: 6px 0; }
 .bar-label { font-size: 12.5px; color: var(--ink-muted); display: flex; align-items: center; gap: 6px; }
@@ -791,6 +792,9 @@ __CSS__
       <p class="panel-sub">Cada vez que alguien toca WhatsApp o envía un formulario en coscor.life, en el período elegido arriba · fuente, página y casa de interés tal como se registraron en esa visita</p>
       <div class="kpi-grid" id="webContactsKpis" style="--kpi-accent:var(--accent-teal); margin-bottom:18px;"></div>
       <div class="table-scroll"><table class="data-table" id="webContactsTable"></table></div>
+      <h3 class="subhead">Contactos por canal</h3>
+      <p class="panel-sub">De dónde vino el tráfico que terminó contactando, en el mismo período</p>
+      <div class="table-scroll"><table class="data-table" id="webChannelsTable"></table></div>
     </div>
 
     <div class="panel wide-panel">
@@ -1469,6 +1473,44 @@ function renderWebContacts(r) {
       }).join('')}
     </tbody>` : '<tbody><tr><td class="empty-note" style="border-bottom:none;">Sin conversiones de la web en este período.</td></tr></tbody>';
   makeSortable('webContactsTable');
+}
+
+// Mismo criterio de agrupación que renderWebContacts, pero por canal en vez de fila por fila --
+// para que el gerente de marketing vea de un vistazo de dónde viene el tráfico que convierte
+// (Instagram, Google, directo, etc.), sin tener que contar filas a mano en la tabla de detalle.
+function renderWebChannels(r) {
+  const rows = filterWebContacts(r.start, r.end);
+  const byCanal = {};
+  for (const c of rows) {
+    const canal = c.canal || 'Sin datos';
+    const e = byCanal[canal] || { total: 0, porTipo: {} };
+    e.total++;
+    e.porTipo[c.tipo] = (e.porTipo[c.tipo] || 0) + 1;
+    byCanal[canal] = e;
+  }
+  const canales = Object.entries(byCanal).sort((a, b) => b[1].total - a[1].total);
+  const total = rows.length;
+
+  document.getElementById('webChannelsTable').innerHTML = canales.length ? `
+    <thead><tr>
+      <th>Canal</th><th>Contactos</th><th>% del período</th><th>Por tipo</th>
+    </tr></thead>
+    <tbody>
+      ${canales.map(([canal, e]) => {
+        const porTipoTxt = WEB_CONTACT_TYPE_ORDER
+          .concat(Object.keys(e.porTipo).filter(t => !WEB_CONTACT_TYPE_ORDER.includes(t)))
+          .filter(t => e.porTipo[t])
+          .map(t => `${WEB_CONTACT_TYPE_ICON[t] || '📩'} ${e.porTipo[t]}`)
+          .join(' · ');
+        return `<tr>
+          <td class="label-cell" data-sort="${canal}">${canal}</td>
+          <td data-sort="${e.total}">${fmtInt(e.total)}</td>
+          <td data-sort="${e.total}">${total ? (e.total / total * 100).toFixed(1) : '0.0'}%</td>
+          <td data-sort="${canal}">${porTipoTxt}</td>
+        </tr>`;
+      }).join('')}
+    </tbody>` : '<tbody><tr><td class="empty-note" style="border-bottom:none;">Sin conversiones de la web en este período.</td></tr></tbody>';
+  makeSortable('webChannelsTable');
 }
 
 // link_pagina de "Contactos web" es una URL completa ("https://coscor.life/properties/foo");
@@ -2416,6 +2458,7 @@ function render(rangeKeyOrRange) {
 
   // ---- Tab "Web": conversiones de coscor.life + analytics GA4 -- mismo rango r de arriba ----
   renderWebContacts(r);
+  renderWebChannels(r);
   renderWebAnalytics(r);
   renderWebHouses(r);
 }
