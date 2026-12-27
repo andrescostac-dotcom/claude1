@@ -807,8 +807,14 @@ __CSS__
 
     <div class="panel wide-panel">
       <h2>Páginas más vistas</h2>
-      <p class="panel-sub">Según el período elegido arriba · tiempo promedio = tiempo total de interacción / sesiones de esa página</p>
+      <p class="panel-sub">Según el período elegido arriba · tiempo promedio = tiempo total de interacción / sesiones de esa página · contactos = conversiones de la web originadas en esa página</p>
       <div class="table-scroll"><table class="data-table" id="webPagesTable"></table></div>
+    </div>
+
+    <div class="panel wide-panel">
+      <h2>Conversión por casa</h2>
+      <p class="panel-sub">Según el período elegido arriba · visitas a la ficha de la casa, contactos generados (WhatsApp o formulario) y tasa de conversión -- para priorizar qué casas atraen tráfico pero no convierten vs. cuáles sí convierten</p>
+      <div class="table-scroll"><table class="data-table" id="webHousesTable"></table></div>
     </div>
 
   </div>
@@ -1465,6 +1471,13 @@ function renderWebContacts(r) {
   makeSortable('webContactsTable');
 }
 
+// link_pagina de "Contactos web" es una URL completa ("https://coscor.life/properties/foo");
+// page_path de "WebAnalyticsPages" es solo el path ("/properties/foo") -- hace falta extraer el
+// path de la URL completa para poder cruzar ambas fuentes por página/casa.
+function pathFromUrl(url) {
+  try { return new URL(url).pathname; } catch (e) { return ''; }
+}
+
 function renderWebAnalytics(r) {
   const daily = filterWebDaily(r.start, r.end);
   const totSessions = daily.reduce((s, x) => s + x.sessions, 0);
@@ -1501,23 +1514,87 @@ function renderWebAnalytics(r) {
     if (p.page_title) e.titleViews[p.page_title] = (e.titleViews[p.page_title] || 0) + p.screen_page_views;
     byPath[p.page_path] = e;
   }
+
+  // Contactos de "Contactos web" originados en cada página, mismo período -- ver pathFromUrl().
+  const contactsByPath = {};
+  for (const c of filterWebContacts(r.start, r.end)) {
+    const path = pathFromUrl(c.link_pagina);
+    if (path) contactsByPath[path] = (contactsByPath[path] || 0) + 1;
+  }
+
   const pageRows = Object.entries(byPath).sort((a, b) => b[1].views - a[1].views).slice(0, 15);
   document.getElementById('webPagesTable').innerHTML = pageRows.length ? `
-    <thead><tr><th>Página</th><th>Vistas</th><th>Sesiones</th><th>Tiempo promedio</th></tr></thead>
+    <thead><tr><th>Página</th><th>Vistas</th><th>Sesiones</th><th>Tiempo promedio</th><th>Contactos</th></tr></thead>
     <tbody>
       ${pageRows.map(([path, e]) => {
         const avg = e.sessions ? e.duration / e.sessions : null;
         const titleEntries = Object.entries(e.titleViews).sort((a, b) => b[1] - a[1]);
         const title = titleEntries.length ? titleEntries[0][0] : '';
+        const contactosN = contactsByPath[path] || 0;
         return `<tr>
           <td class="label-cell" data-sort="${title || path}">${title || path}<span class="result-caption">${path}</span></td>
           <td data-sort="${e.views}">${fmtInt(e.views)}</td>
           <td data-sort="${e.sessions}">${fmtInt(e.sessions)}</td>
           <td data-sort="${avg ?? ''}">${fmtDuration(avg)}</td>
+          <td data-sort="${contactosN}">${fmtInt(contactosN)}</td>
         </tr>`;
       }).join('')}
     </tbody>` : '<tbody><tr><td class="empty-note" style="border-bottom:none;">Sin datos de analytics en este período.</td></tr></tbody>';
   makeSortable('webPagesTable');
+}
+
+// Pensada para el gerente de marketing: 1 fila por casa (ficha /properties/<slug>) con visitas,
+// contactos generados y tasa de conversión, para priorizar qué casas atraen tráfico pero no
+// convierten vs. cuáles sí convierten. Cruza WebAnalyticsPages (visitas) con Contactos web
+// (contactos) por página -- ver pathFromUrl(). Una casa con contacto pero sin ninguna vista de
+// GA4 en el período (p.ej. si GA4_PROPERTY_ID recién se configuró y hay contactos de antes de
+// esa fecha) igual se muestra, agrupada por casa_pagina, para no perderla -- aunque sin vistas
+// no se puede calcular una tasa de conversión real (queda en "—").
+function renderWebHouses(r) {
+  const pages = filterWebPages(r.start, r.end);
+  const byPath = {};
+  for (const p of pages) {
+    if (!/^\/properties\/./.test(p.page_path)) continue; // solo fichas de casa, no el listado
+    const e = byPath[p.page_path] || { titleViews: {}, views: 0 };
+    e.views += p.screen_page_views;
+    if (p.page_title) e.titleViews[p.page_title] = (e.titleViews[p.page_title] || 0) + p.screen_page_views;
+    byPath[p.page_path] = e;
+  }
+
+  const contactsByPath = {};
+  const contactsByCasaSinPath = {};
+  for (const c of filterWebContacts(r.start, r.end)) {
+    const path = pathFromUrl(c.link_pagina);
+    if (path && /^\/properties\/./.test(path)) contactsByPath[path] = (contactsByPath[path] || 0) + 1;
+    else if (c.casa_pagina) contactsByCasaSinPath[c.casa_pagina] = (contactsByCasaSinPath[c.casa_pagina] || 0) + 1;
+  }
+
+  const rows = [];
+  const seenTitles = new Set();
+  for (const [path, e] of Object.entries(byPath)) {
+    const titleEntries = Object.entries(e.titleViews).sort((a, b) => b[1] - a[1]);
+    const title = titleEntries.length ? titleEntries[0][0] : path;
+    seenTitles.add(title);
+    const contactos = contactsByPath[path] || 0;
+    rows.push({ title, path, visitas: e.views, contactos, conv: e.views ? contactos / e.views * 100 : null });
+  }
+  for (const [casa, n] of Object.entries(contactsByCasaSinPath)) {
+    if (seenTitles.has(casa)) continue; // ya contada arriba bajo el mismo nombre
+    rows.push({ title: casa, path: '', visitas: 0, contactos: n, conv: null });
+  }
+  rows.sort((a, b) => (b.conv ?? -1) - (a.conv ?? -1) || b.contactos - a.contactos);
+
+  document.getElementById('webHousesTable').innerHTML = rows.length ? `
+    <thead><tr><th>Casa</th><th>Visitas</th><th>Contactos</th><th>Conversión</th></tr></thead>
+    <tbody>
+      ${rows.map(h => `<tr>
+        <td class="label-cell" data-sort="${h.title}">${h.title}${h.path ? `<span class="result-caption">${h.path}</span>` : ''}</td>
+        <td data-sort="${h.visitas}">${fmtInt(h.visitas)}</td>
+        <td data-sort="${h.contactos}">${fmtInt(h.contactos)}</td>
+        <td data-sort="${h.conv ?? -1}">${h.conv == null ? '—' : h.conv.toFixed(2) + '%'}</td>
+      </tr>`).join('')}
+    </tbody>` : '<tbody><tr><td class="empty-note" style="border-bottom:none;">Sin datos de casas en este período.</td></tr></tbody>';
+  makeSortable('webHousesTable');
 }
 
 // Al igual que los gráficos de "Costos y Resultados", este NO usa el rango r del filtro de
@@ -1589,6 +1666,27 @@ function axisMonthTick(x, anchor, label, monthY, yearY) {
   return `<text class="chart-axis-label" x="${x}" y="${monthY}" text-anchor="${anchor}">${label.month}<tspan x="${x}" dy="16">${label.year}</tspan></text>`;
 }
 
+// "middle" para todo tick normal (1 línea, angosto -- ver el comentario de monthAxisLabels).
+// PERO el tick que además muestra el año (showYear, 2 líneas: mes + año en una 2da línea) es
+// bastante más ANCHO que un mes solo -- confirmado en vivo con 10 meses de historial de GA4 (el
+// caso de "Costos y Resultados", con menos buckets, nunca lo había destapado): centrado, ese
+// tick se pisa contra su vecino inmediato apenas hay varios meses apretados en poco ancho (en
+// particular el primer tick de la serie, el más cerca del borde izquierdo -- exactamente donde
+// cae showYear la primera vez). Si ese tick ancho es el primero o el último de la serie, no hay
+// ningún motivo para mantenerlo centrado: hay margen libre de sobra hacia AFUERA del gráfico
+// (el padding lateral) y ningún vecino de ese lado con quien pisarse -- alcanza con anclar el
+// texto hacia ese lado libre ('end' en el primero, para que crezca a la izquierda; 'start' en el
+// último, para que crezca a la derecha). Un showYear en el MEDIO de la serie (un cambio de año a
+// mitad de gráfico) sí tiene vecinos de los 2 lados por igual, así que ahí 'middle' sigue siendo
+// lo más razonable -- no hay evidencia hoy de que eso rompa (ningún gráfico de este dashboard
+// tiene datos de más de 1 año todavía).
+function tickAnchor(label, i, n) {
+  if (!label.showYear) return 'middle';
+  if (i === 0) return 'end';
+  if (i === n - 1) return 'start';
+  return 'middle';
+}
+
 function computeBucketMetrics(b) {
   const leads = filterLeads(b.start, b.end);
   const metaRows = filterMetaDaily(b.start, b.end);
@@ -1650,11 +1748,11 @@ function renderLineChart(containerId, buckets, getValue, fmt) {
     return `<line class="chart-gridline" x1="${padL}" x2="${W - padR}" y1="${yy}" y2="${yy}"/>${label}`;
   }).join('');
 
-  // "middle" para todos los ticks -- con un tick por mes, ya no hay solo 2 pegados a los bordes
-  // (que sí necesitaban "start"/"end" para no salirse) -- centrado se ve prolijo y no se pisa
-  // con el vecino (probado en vivo: "start" en el primero invadía el segundo).
+  // "middle" para todos los ticks de 1 línea (con un tick por mes, centrado se ve prolijo y no
+  // se pisa con el vecino) -- pero el tick que muestra el año (2 líneas, más ancho) se ancla
+  // hacia afuera cuando es el primero o el último de la serie -- ver tickAnchor().
   const axisLabels = monthAxisLabels(buckets);
-  const xLabels = points.map((p, i) => axisMonthTick(xScale(p.x).toFixed(1), 'middle', axisLabels[i], H - 16, H - 4)).join('');
+  const xLabels = points.map((p, i) => axisMonthTick(xScale(p.x).toFixed(1), tickAnchor(axisLabels[i], i, points.length), axisLabels[i], H - 16, H - 4)).join('');
 
   const dotsHtml = points.map((p, i) => p.value == null ? '' :
     `<circle class="chart-pt" data-i="${i}" cx="${xScale(p.x).toFixed(1)}" cy="${yScale(p.value).toFixed(1)}" r="10" fill="transparent"/>`
@@ -1763,9 +1861,10 @@ function renderComboChart(containerId, buckets, barGetter, lineGetter, barLabel,
     pathD += `${prevInvalid ? 'M' : 'L'} ${xCenter(i).toFixed(1)} ${yLine(p.lineVal).toFixed(1)} `;
   });
 
-  // "middle" para todos los ticks -- ver el comentario igual en renderLineChart.
+  // Ver tickAnchor() -- mismo criterio que renderLineChart (centrado salvo el tick con año,
+  // en los bordes de la serie, que se ancla hacia afuera para no pisar al vecino).
   const axisLabels = monthAxisLabels(buckets);
-  const xLabels = items.map((p, i) => axisMonthTick(xCenter(i).toFixed(1), 'middle', axisLabels[i], H - 16, H - 4)).join('');
+  const xLabels = items.map((p, i) => axisMonthTick(xCenter(i).toFixed(1), tickAnchor(axisLabels[i], i, items.length), axisLabels[i], H - 16, H - 4)).join('');
 
   const hitRectsHtml = items.map((p, i) => {
     const x = padL + colW * i;
@@ -2318,6 +2417,7 @@ function render(rangeKeyOrRange) {
   // ---- Tab "Web": conversiones de coscor.life + analytics GA4 -- mismo rango r de arriba ----
   renderWebContacts(r);
   renderWebAnalytics(r);
+  renderWebHouses(r);
 }
 
 const FILTERS = [
