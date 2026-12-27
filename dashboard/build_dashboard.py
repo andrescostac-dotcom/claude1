@@ -231,6 +231,18 @@ def clean_page_title(title):
     return _TITLE_SUFFIX_RE.sub("", title or "").strip()
 
 
+# Páginas 404 reales del histórico de GA4 (de antes de la migración a Astro, o links rotos
+# compartidos) -- confirmado en la planilla real: "Page Not Found - CosCor" (inglés, el título
+# que usaba el sitio viejo en Framer) y "Página no encontrada · CosCor" (español, variante
+# puntual). Se descartan acá, antes de armar page_title/page_path, para que no aparezcan ni en
+# "Páginas más vistas" ni en "Conversión por casa" (que se arman a partir de esta misma lista).
+_NOT_FOUND_RE = __import__("re").compile(r"page\s*not\s*found|p[aá]gina\s*no\s*encontrada", __import__("re").I)
+
+
+def is_not_found_title(title):
+    return bool(_NOT_FOUND_RE.search(title or ""))
+
+
 web_analytics_pages_out = []
 if "WebAnalyticsPages" in wb.sheetnames:
     wsp = wb["WebAnalyticsPages"]
@@ -238,6 +250,8 @@ if "WebAnalyticsPages" in wb.sheetnames:
     for r in rowsp[1:] if rowsp else []:
         date = r[0] if len(r) > 0 else None
         if not isinstance(date, datetime.datetime):
+            continue
+        if is_not_found_title(r[2] if len(r) > 2 else None):
             continue
         web_analytics_pages_out.append({
             "date": date.strftime("%Y-%m-%d"),
@@ -1437,8 +1451,9 @@ function fmtDuration(totalSeconds) {
 const WEB_CONTACT_TYPE_ORDER = ['WhatsApp', 'Formulario contacto', 'Formulario inversores'];
 const WEB_CONTACT_TYPE_ICON = { 'WhatsApp': '💬', 'Formulario contacto': '✉️', 'Formulario inversores': '💼' };
 
-function renderWebContacts(r) {
-  const rows = filterWebContacts(r.start, r.end).slice().sort((a, b) => b.fecha - a.fecha);
+function renderWebContacts(r, extendToday) {
+  const end = extendToday ? Math.max(r.end, todayKey) : r.end;
+  const rows = filterWebContacts(r.start, end).slice().sort((a, b) => b.fecha - a.fecha);
   const byTipo = {};
   for (const c of rows) byTipo[c.tipo] = (byTipo[c.tipo] || 0) + 1;
   // Siempre muestra los 3 tipos conocidos (aunque den 0 en el período), más cualquier tipo
@@ -1478,8 +1493,9 @@ function renderWebContacts(r) {
 // Mismo criterio de agrupación que renderWebContacts, pero por canal en vez de fila por fila --
 // para que el gerente de marketing vea de un vistazo de dónde viene el tráfico que convierte
 // (Instagram, Google, directo, etc.), sin tener que contar filas a mano en la tabla de detalle.
-function renderWebChannels(r) {
-  const rows = filterWebContacts(r.start, r.end);
+function renderWebChannels(r, extendToday) {
+  const end = extendToday ? Math.max(r.end, todayKey) : r.end;
+  const rows = filterWebContacts(r.start, end);
   const byCanal = {};
   for (const c of rows) {
     const canal = c.canal || 'Sin datos';
@@ -1592,7 +1608,8 @@ function renderWebAnalytics(r) {
 // GA4 en el período (p.ej. si GA4_PROPERTY_ID recién se configuró y hay contactos de antes de
 // esa fecha) igual se muestra, agrupada por casa_pagina, para no perderla -- aunque sin vistas
 // no se puede calcular una tasa de conversión real (queda en "—").
-function renderWebHouses(r) {
+function renderWebHouses(r, extendToday) {
+  const contactsEnd = extendToday ? Math.max(r.end, todayKey) : r.end;
   const pages = filterWebPages(r.start, r.end);
   const byPath = {};
   for (const p of pages) {
@@ -1605,7 +1622,7 @@ function renderWebHouses(r) {
 
   const contactsByPath = {};
   const contactsByCasaSinPath = {};
-  for (const c of filterWebContacts(r.start, r.end)) {
+  for (const c of filterWebContacts(r.start, contactsEnd)) {
     const path = pathFromUrl(c.link_pagina);
     if (path && /^\/properties\/./.test(path)) contactsByPath[path] = (contactsByPath[path] || 0) + 1;
     else if (c.casa_pagina) contactsByCasaSinPath[c.casa_pagina] = (contactsByCasaSinPath[c.casa_pagina] || 0) + 1;
@@ -2115,6 +2132,15 @@ function render(rangeKeyOrRange) {
   const isCustom = typeof rangeKeyOrRange !== 'string';
   const r = isCustom ? rangeKeyOrRange : RANGES[rangeKeyOrRange];
   const noPrev = r.prevStart === null;
+  // Contactos web llega en tiempo real por webhook (no por sync diaria como Leads/Meta/GA4),
+  // así que "hoy" ahí SÍ está completo -- a diferencia del resto, conviene mostrarlo ya. Se
+  // extiende el fin del rango a hoy en los períodos "abiertos hacia el presente" (todo el
+  // período, últimos 7/30 días, este mes hasta la fecha): su `end` normal ya apunta a
+  // lastCompleteDayKey (ayer), así que extenderlo a hoy sigue siendo justo "lo que llevamos
+  // de ese rango". "Ayer" y "el mes pasado" apuntan a un día/mes fijo del pasado -- sumarles
+  // hoy les cambiaría el significado, así que esos (y cualquier rango personalizado, ya
+  // elegido explícitamente por quien mira el dashboard) quedan como están.
+  const extendContactsToday = !isCustom && rangeKeyOrRange !== 'yesterday' && rangeKeyOrRange !== 'lastMonth';
   document.querySelectorAll('.filter-btn').forEach(b => b.classList.toggle('active', !isCustom && b.dataset.range === rangeKeyOrRange));
   document.getElementById('customRangeBar').classList.toggle('active', isCustom);
 
@@ -2457,10 +2483,10 @@ function render(rangeKeyOrRange) {
   renderRecommendations(computeRecommendations(r, curLeads, curMeta, curAgg, prevAgg, prevMeta));
 
   // ---- Tab "Web": conversiones de coscor.life + analytics GA4 -- mismo rango r de arriba ----
-  renderWebContacts(r);
-  renderWebChannels(r);
+  renderWebContacts(r, extendContactsToday);
+  renderWebChannels(r, extendContactsToday);
   renderWebAnalytics(r);
-  renderWebHouses(r);
+  renderWebHouses(r, extendContactsToday);
 }
 
 const FILTERS = [
