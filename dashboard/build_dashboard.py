@@ -615,15 +615,21 @@ table.data-table tbody tr:hover td { background: var(--surface-2); }
 .chart-caption { font-size: 12.5px; color: var(--ink-muted); margin: 0 0 14px; line-height: 1.45; }
 .chart-wrap { position: relative; }
 .chart-svg { width: 100%; height: auto; aspect-ratio: 480 / 150; display: block; overflow: visible; }
-.chart-line { fill: none; stroke: var(--accent-blue); stroke-width: 2.8; stroke-linejoin: round; stroke-linecap: round; }
-.chart-gridline { stroke: var(--border); stroke-width: 1; }
-/* Ojo: este texto vive DENTRO del <svg viewBox="0 0 480 150">, que se achica bastante al
-   dibujarse en pantalla (una chart-card real mide ~270-380px de ancho, no 480) — por eso el
-   font-size acá tiene que ser bastante más grande que el resto de la página para que en
-   pantalla termine leyéndose a un tamaño normal, no diminuto. */
-.chart-axis-label { font-family: "IBM Plex Mono", monospace; font-size: 20px; font-weight: 500; fill: var(--ink-muted); }
-.chart-hover-line { stroke: var(--ink-muted); stroke-width: 1.4; stroke-dasharray: 3 3; }
-.chart-hover-dot { fill: var(--accent-blue); stroke: var(--surface-2); stroke-width: 2.5; }
+.chart-line { fill: none; stroke: var(--accent-blue); stroke-width: 2.8; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.chart-gridline { stroke: var(--border); stroke-width: 1; vector-effect: non-scaling-stroke; }
+/* Este texto vive DENTRO del <svg viewBox="0 0 480 150">, cuyo tamaño real en pantalla varía
+   MUCHO según dónde se use: ~270-380px de ancho en "Costo por visita" (3 por fila), pero
+   ~1000-1100px en "Sesiones por mes" (ocupa el panel entero, un solo chart-card). Un font-size
+   fijo en unidades de viewBox se ve bien en un caso y gigante en el otro (probado en vivo: 20
+   unidades terminaban siendo ~14px reales en un caso y ~46px en el otro, "en bloques"). Por eso
+   el tamaño real NO se fija acá sino que lo calcula applyChartTextScale() después de insertar
+   el SVG (mide el ancho ya renderizado y fija --chart-axis-size a un tamaño en px CONSTANTE,
+   sin importar cuán ancho quede el gráfico) -- este valor es solo el fallback antes de que corra
+   el JS (o si por algún motivo no corriera). */
+.chart-axis-label { font-family: "IBM Plex Mono", monospace; font-size: var(--chart-axis-size, 13px); font-weight: 500; fill: var(--ink-muted); }
+.chart-dot { fill: var(--accent-blue); stroke: var(--surface); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.chart-hover-line { stroke: var(--ink-muted); stroke-width: 1.4; stroke-dasharray: 3 3; vector-effect: non-scaling-stroke; }
+.chart-hover-dot { fill: var(--accent-blue); stroke: var(--surface-2); stroke-width: 2.5; vector-effect: non-scaling-stroke; }
 .chart-tooltip { position: absolute; pointer-events: none; background: var(--ink); color: var(--bg);
   font-family: "IBM Plex Mono", monospace; font-size: 13px; font-weight: 600; padding: 6px 11px; border-radius: 7px;
   white-space: nowrap; transform: translate(-50%, -130%); box-shadow: var(--shadow); z-index: 2; }
@@ -1722,7 +1728,40 @@ function monthAxisLabels(buckets) {
 // entre sin recortarse.
 function axisMonthTick(x, anchor, label, monthY, yearY) {
   if (!label.showYear) return `<text class="chart-axis-label" x="${x}" y="${yearY}" text-anchor="${anchor}">${label.month}</text>`;
-  return `<text class="chart-axis-label" x="${x}" y="${monthY}" text-anchor="${anchor}">${label.month}<tspan x="${x}" dy="16">${label.year}</tspan></text>`;
+  // dy="16" es un valor de arranque (pensado para los ~14px reales de un chart-card angosto) --
+  // applyChartTextScale() lo corrige después de montar, según el ancho real de este gráfico en
+  // particular, para que la 2da línea (el año) quede separada en la misma proporción sin
+  // importar cuán grande o chico termine el texto.
+  return `<text class="chart-axis-label" x="${x}" y="${monthY}" text-anchor="${anchor}">${label.month}<tspan class="chart-axis-year" x="${x}" dy="16">${label.year}</tspan></text>`;
+}
+
+// Mide el ancho YA RENDERIZADO del SVG (una chart-card real puede medir desde ~270px, 3 por
+// fila en "Costos y Resultados", hasta ~1100px, un chart-card solo ocupando todo el panel en
+// "Sesiones por mes") y fija el tamaño de los labels de eje a un tamaño FINAL constante en px --
+// sin esto, el mismo font-size en unidades de viewBox se ve ~3x más grande en un gráfico ancho
+// que en uno angosto (probado en vivo: 20 unidades = ~14px reales en un caso, ~46px en el otro,
+// "en bloques" -- exactamente lo que reportó el usuario en "Sesiones por mes"). CHART_AXIS_PX
+// es el tamaño final buscado, elegido para calzar con el resto de los datos chicos del
+// dashboard (ver --bar-value, 12.5px).
+const CHART_AXIS_PX = 13;
+function applyChartTextScale(el, svgEl, viewBoxWidth) {
+  const apply = () => {
+    // El ancho real da 0 mientras el gráfico está adentro de una pestaña todavía cerrada
+    // (display:none en un ancestro -- ej. "Web" no es la pestaña por default) -- con 0 no hay
+    // forma de calcular la escala real, así que no se toca nada todavía; el ResizeObserver de
+    // abajo vuelve a llamar a esta misma función apenas el gráfico pase a tener ancho de verdad
+    // (sea porque se abrió la pestaña o porque cambió el tamaño de la ventana).
+    const rect = svgEl.getBoundingClientRect();
+    if (!rect.width) return;
+    const scale = rect.width / viewBoxWidth;
+    const axisSize = CHART_AXIS_PX / scale;
+    el.style.setProperty('--chart-axis-size', axisSize.toFixed(2) + 'px');
+    // La separación entre el mes y el año (2da línea) tiene que crecer/achicarse en la misma
+    // proporción que el tamaño de letra recién fijado, si no queda desproporcionada.
+    el.querySelectorAll('.chart-axis-year').forEach(t => t.setAttribute('dy', (axisSize * 0.85).toFixed(2)));
+  };
+  apply();
+  if (window.ResizeObserver) new ResizeObserver(apply).observe(svgEl);
 }
 
 // "middle" para todo tick normal (1 línea, angosto -- ver el comentario de monthAxisLabels).
@@ -1802,8 +1841,11 @@ function renderLineChart(containerId, buckets, getValue, fmt) {
     // justo donde ahora también vive el 1er tick del eje X (mes+año en 2 líneas) desde que se
     // agregó un tick por mes, y se pisaban (probado en vivo). El "0" ya se entiende solo: es
     // la base del gráfico.
+    // dominant-baseline="middle" centra el texto en su propio y, sin un offset manual (como el
+    // viejo "+6", pensado para un font-size que ya no es fijo -- ver applyChartTextScale()) --
+    // queda centrado sin importar qué tamaño final termine teniendo la letra.
     const label = f === 0 ? '' :
-      `<text class="chart-axis-label" x="${padL - 10}" y="${(+yy + 6).toFixed(1)}" text-anchor="end">${fmtAxis(y)}</text>`;
+      `<text class="chart-axis-label" x="${padL - 10}" y="${yy}" text-anchor="end" dominant-baseline="middle">${fmtAxis(y)}</text>`;
     return `<line class="chart-gridline" x1="${padL}" x2="${W - padR}" y1="${yy}" y2="${yy}"/>${label}`;
   }).join('');
 
@@ -1813,6 +1855,13 @@ function renderLineChart(containerId, buckets, getValue, fmt) {
   const axisLabels = monthAxisLabels(buckets);
   const xLabels = points.map((p, i) => axisMonthTick(xScale(p.x).toFixed(1), tickAnchor(axisLabels[i], i, points.length), axisLabels[i], H - 16, H - 4)).join('');
 
+  // Puntos SIEMPRE visibles en cada mes con dato real (antes solo existía un punto invisible
+  // para capturar el hover -- sin pasar el mouse, no había forma de ver dónde caía cada valor;
+  // en el celular, sin hover, no se veía nunca ninguno). chart-pt sigue existiendo aparte, más
+  // grande y transparente, solo para agrandar el área donde engancha el mouse/dedo.
+  const visibleDotsHtml = points.map((p, i) => p.value == null ? '' :
+    `<circle class="chart-dot" cx="${xScale(p.x).toFixed(1)}" cy="${yScale(p.value).toFixed(1)}" r="3"/>`
+  ).join('');
   const dotsHtml = points.map((p, i) => p.value == null ? '' :
     `<circle class="chart-pt" data-i="${i}" cx="${xScale(p.x).toFixed(1)}" cy="${yScale(p.value).toFixed(1)}" r="10" fill="transparent"/>`
   ).join('');
@@ -1821,6 +1870,7 @@ function renderLineChart(containerId, buckets, getValue, fmt) {
     <svg class="chart-svg" viewBox="0 0 ${W} ${H}">
       ${gridLines}
       <path class="chart-line" d="${pathD.trim()}"/>
+      ${visibleDotsHtml}
       ${xLabels}
       <line class="chart-hover-line" id="${containerId}-hoverline" x1="0" x2="0" y1="${padT}" y2="${H - padB}" style="display:none"/>
       <circle class="chart-hover-dot" id="${containerId}-hoverdot" r="4" style="display:none"/>
@@ -1831,6 +1881,7 @@ function renderLineChart(containerId, buckets, getValue, fmt) {
 
   const wrapEl = el.querySelector('.chart-wrap');
   const svgEl = el.querySelector('svg');
+  applyChartTextScale(el, svgEl, W);
   const hoverLine = el.querySelector(`#${containerId}-hoverline`);
   const hoverDot = el.querySelector(`#${containerId}-hoverdot`);
   const tooltip = el.querySelector(`#${containerId}-tooltip`);
@@ -1900,9 +1951,11 @@ function renderComboChart(containerId, buckets, barGetter, lineGetter, barLabel,
 
   const gridLines = [0, 0.5, 1].map(f => {
     const yy = (padT + (H - padT - padB) * (1 - f)).toFixed(1);
+    // dominant-baseline="middle" en vez de un offset fijo ("+6") -- ver el mismo cambio y su
+    // motivo en renderLineChart.
     return `<line class="chart-gridline" x1="${padL}" x2="${W - padR}" y1="${yy}" y2="${yy}"/>
-      <text class="chart-axis-label" x="${padL - 8}" y="${(+yy + 6).toFixed(1)}" text-anchor="end">${compactAxisFmt(maxBar * f, barFmt)}</text>
-      <text class="chart-axis-label" x="${W - padR + 8}" y="${(+yy + 6).toFixed(1)}" text-anchor="start">${compactAxisFmt(maxLine * f, lineFmt)}</text>`;
+      <text class="chart-axis-label" x="${padL - 8}" y="${yy}" text-anchor="end" dominant-baseline="middle">${compactAxisFmt(maxBar * f, barFmt)}</text>
+      <text class="chart-axis-label" x="${W - padR + 8}" y="${yy}" text-anchor="start" dominant-baseline="middle">${compactAxisFmt(maxLine * f, lineFmt)}</text>`;
   }).join('');
 
   const barsHtml = items.map((p, i) => {
@@ -1950,6 +2003,7 @@ function renderComboChart(containerId, buckets, barGetter, lineGetter, barLabel,
 
   const wrapEl = el.querySelector('.chart-wrap');
   const svgEl = el.querySelector('svg');
+  applyChartTextScale(el, svgEl, W);
   const hoverLine = el.querySelector(`#${containerId}-hoverline`);
   const hoverDot = el.querySelector(`#${containerId}-hoverdot`);
   const tooltip = el.querySelector(`#${containerId}-tooltip`);
