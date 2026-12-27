@@ -166,6 +166,88 @@ for r in meta_rows:
         "post_engagement": float(post_engagement or 0),
     })
 
+# ---- Contactos web (conversiones de coscor.life: WhatsApp, formularios) ----
+# Pestaña opcional -- puede no existir todavía (si el webhook de Netlify no se desplegó) o venir
+# vacía. También puede traer filas en blanco (duplicados del webhook que se limpiaron a mano en
+# la planilla, ver apps-script-sync.gs) -- se descartan por `fecha is None`.
+web_contacts_out = []
+if "Contactos web" in wb.sheetnames:
+    wsc = wb["Contactos web"]
+    rowsc = list(wsc.iter_rows(values_only=True))
+    if rowsc:
+        hc = rowsc[0]
+        colc = {name: i for i, name in enumerate(hc)}
+
+        def getc(r, name, default=None):
+            i = colc.get(name)
+            return r[i] if i is not None and i < len(r) else default
+
+        for r in rowsc[1:]:
+            fecha = getc(r, "fecha")
+            if not isinstance(fecha, datetime.datetime):
+                continue
+            paginas_vistas = getc(r, "paginas_vistas")
+            web_contacts_out.append({
+                "fecha": calendar.timegm(fecha.timetuple()),
+                "tipo": str(getc(r, "tipo") or ""),
+                "casa_pagina": str(getc(r, "casa_pagina") or ""),
+                "canal": str(getc(r, "canal") or ""),
+                "primera_visita": str(getc(r, "primera_visita") or ""),
+                "paginas_vistas": int(paginas_vistas) if isinstance(paginas_vistas, (int, float)) else None,
+                "dispositivo": str(getc(r, "dispositivo") or ""),
+                "nombre": str(getc(r, "nombre") or ""),
+                "email": str(getc(r, "email") or ""),
+                "celular": str(getc(r, "celular") or ""),
+                "motivo_monto": str(getc(r, "motivo_monto") or ""),
+                "mensaje": str(getc(r, "mensaje") or ""),
+                "link_pagina": str(getc(r, "link_pagina") or ""),
+            })
+
+# ---- WebAnalyticsDaily / WebAnalyticsPages (GA4: tiempo en sitio, páginas más visitadas) ----
+# Mismas 2 pestañas opcionales -- pueden no existir todavía si GA4_PROPERTY_ID no está
+# configurado en el Apps Script (syncWebAnalytics() se salta sola en ese caso).
+web_analytics_daily_out = []
+if "WebAnalyticsDaily" in wb.sheetnames:
+    wsd = wb["WebAnalyticsDaily"]
+    rowsd = list(wsd.iter_rows(values_only=True))
+    for r in rowsd[1:] if rowsd else []:
+        date = r[0] if len(r) > 0 else None
+        if not isinstance(date, datetime.datetime):
+            continue
+        web_analytics_daily_out.append({
+            "date": date.strftime("%Y-%m-%d"),
+            "sessions": float(r[1] or 0),
+            "active_users": float(r[2] or 0),
+            "engaged_sessions": float(r[3] or 0),
+            "user_engagement_duration": float(r[4] or 0),
+        })
+
+# "- CosCor" (y variantes con guion largo) al final del page_title de GA4 -- se recorta para
+# mostrar un nombre más limpio en la tabla de páginas más vistadas.
+_TITLE_SUFFIX_RE = __import__("re").compile(r"\s*[-–—]\s*CosCor\s*$")
+
+
+def clean_page_title(title):
+    return _TITLE_SUFFIX_RE.sub("", title or "").strip()
+
+
+web_analytics_pages_out = []
+if "WebAnalyticsPages" in wb.sheetnames:
+    wsp = wb["WebAnalyticsPages"]
+    rowsp = list(wsp.iter_rows(values_only=True))
+    for r in rowsp[1:] if rowsp else []:
+        date = r[0] if len(r) > 0 else None
+        if not isinstance(date, datetime.datetime):
+            continue
+        web_analytics_pages_out.append({
+            "date": date.strftime("%Y-%m-%d"),
+            "page_path": str(r[1] or ""),
+            "page_title": clean_page_title(r[2]),
+            "screen_page_views": float(r[3] or 0),
+            "sessions": float(r[4] or 0),
+            "user_engagement_duration": float(r[5] or 0),
+        })
+
 # ---- "Meta" tab: last sync timestamp ----
 ws3 = wb["Meta"]
 last_sync_raw = ws3["A2"].value
@@ -195,9 +277,14 @@ payload = {
     "exclude_tags": EXCLUDE_TAGS,
     "result_label": RESULT_LABEL,
     "result_field": RESULT_FIELD,
+    "web_contacts": web_contacts_out,
+    "web_analytics_daily": web_analytics_daily_out,
+    "web_analytics_pages": web_analytics_pages_out,
 }
 
-print(f"OK: {len(leads_out)} leads, {len(meta_daily)} filas de meta, generated_at={d['generated_at']}")
+print(f"OK: {len(leads_out)} leads, {len(meta_daily)} filas de meta, "
+      f"{len(web_contacts_out)} conversiones web, {len(web_analytics_daily_out)} días de analytics, "
+      f"generated_at={d['generated_at']}")
 
 
 data_json = json.dumps(payload, ensure_ascii=False)
@@ -584,6 +671,7 @@ __CSS__
     <button class="tab-btn active" data-tab="resumen" role="tab" aria-selected="true">Resumen</button>
     <button class="tab-btn" data-tab="costos" role="tab" aria-selected="false">Costos y Resultados</button>
     <button class="tab-btn" data-tab="wip" role="tab" aria-selected="false">Calendario</button>
+    <button class="tab-btn" data-tab="web" role="tab" aria-selected="false">Web</button>
   </div>
 
   <div class="filter-bar" id="filterBar" role="group" aria-label="Rango de fechas"></div>
@@ -692,6 +780,35 @@ __CSS__
       <h2>Calendario de visitas agendadas</h2>
       <p class="panel-sub">Hora y Casa Visitada de cada lead con visita cargada en Kommo — para que el equipo de ventas tenga visibilidad de un vistazo y no se pierda ninguna reunión. Cada casa tiene un color distinto. <span id="calendarNote"></span></p>
       <div id="calendarWrap"></div>
+    </div>
+
+  </div>
+
+  <div class="tab-panel" id="tab-web" role="tabpanel" hidden>
+
+    <div class="panel wide-panel">
+      <h2>Conversiones de la web</h2>
+      <p class="panel-sub">Cada vez que alguien toca WhatsApp o envía un formulario en coscor.life, en el período elegido arriba · fuente, página y casa de interés tal como se registraron en esa visita</p>
+      <div class="kpi-grid" id="webContactsKpis" style="--kpi-accent:var(--accent-teal); margin-bottom:18px;"></div>
+      <div class="table-scroll"><table class="data-table" id="webContactsTable"></table></div>
+    </div>
+
+    <div class="panel wide-panel">
+      <h2>Analytics del sitio</h2>
+      <p class="panel-sub">Datos de Google Analytics (GA4) de coscor.life, en el período elegido arriba</p>
+      <div class="kpi-grid" id="webAnalyticsKpis" style="--kpi-accent:var(--accent-blue); margin-bottom:18px;"></div>
+    </div>
+
+    <div class="panel wide-panel">
+      <h2>Sesiones por mes</h2>
+      <p class="panel-sub">Todo el historial disponible, por mes · no cambia con el filtro de fecha de arriba (igual que los gráficos de la pestaña "Costos y Resultados")</p>
+      <div class="chart-card"><div id="chartWebSessions"></div></div>
+    </div>
+
+    <div class="panel wide-panel">
+      <h2>Páginas más vistas</h2>
+      <p class="panel-sub">Según el período elegido arriba · tiempo promedio = tiempo total de interacción / sesiones de esa página</p>
+      <div class="table-scroll"><table class="data-table" id="webPagesTable"></table></div>
     </div>
 
   </div>
@@ -1271,6 +1388,154 @@ function renderCalendarWeek(wrap, toolbarHtml, legendHtml, byDay, colorFor) {
   });
 }
 
+// ============ Tab "Web" (conversiones de coscor.life + analytics GA4) ============
+
+// Mismo caso (1) de ARG_OFFSET_MS que los leads: c.fecha ya pasó por la misma cadena Apps
+// Script -> Sheet -> Python (calendar.timegm), así que compara directo, sin corrimiento.
+function filterWebContacts(startKey, endKey) {
+  const s = startKey / 1000;
+  const e = addDaysKey(endKey, 1) / 1000;
+  return DATA.web_contacts.filter(c => c.fecha >= s && c.fecha < e);
+}
+// GA4 ya entrega "date" como string -- mismo criterio que filterMetaDaily.
+function filterWebDaily(startKey, endKey) {
+  const s = keyToStr(startKey), e = keyToStr(endKey);
+  return DATA.web_analytics_daily.filter(r => r.date >= s && r.date <= e);
+}
+function filterWebPages(startKey, endKey) {
+  const s = keyToStr(startKey), e = keyToStr(endKey);
+  return DATA.web_analytics_pages.filter(r => r.date >= s && r.date <= e);
+}
+
+function minWebDataKey() {
+  let minKey = todayKey;
+  for (const r of DATA.web_analytics_daily) {
+    const [y, m, dd] = r.date.split('-').map(Number);
+    const k = dateKey(y, m - 1, dd);
+    if (k < minKey) minKey = k;
+  }
+  return minKey;
+}
+
+function fmtDuration(totalSeconds) {
+  if (totalSeconds == null || isNaN(totalSeconds)) return '—';
+  const s = Math.round(totalSeconds);
+  const m = Math.floor(s / 60), sec = s % 60;
+  return `${m}:${String(sec).padStart(2, '0')} min`;
+}
+
+const WEB_CONTACT_TYPE_ORDER = ['WhatsApp', 'Formulario contacto', 'Formulario inversores'];
+const WEB_CONTACT_TYPE_ICON = { 'WhatsApp': '💬', 'Formulario contacto': '✉️', 'Formulario inversores': '💼' };
+
+function renderWebContacts(r) {
+  const rows = filterWebContacts(r.start, r.end).slice().sort((a, b) => b.fecha - a.fecha);
+  const byTipo = {};
+  for (const c of rows) byTipo[c.tipo] = (byTipo[c.tipo] || 0) + 1;
+  // Siempre muestra los 3 tipos conocidos (aunque den 0 en el período), más cualquier tipo
+  // nuevo que aparezca -- así las tiles no "saltan" de lugar según qué haya en cada período.
+  const tiposVistos = [...new Set([...WEB_CONTACT_TYPE_ORDER, ...rows.map(c => c.tipo)])];
+  document.getElementById('webContactsKpis').innerHTML = tiposVistos.map(t => `
+    <div class="kpi-card">
+      <p class="kpi-label">${WEB_CONTACT_TYPE_ICON[t] || '📩'} ${t}</p>
+      <div class="kpi-value-row"><span class="kpi-value">${fmtInt(byTipo[t] || 0)}</span></div>
+    </div>`).join('');
+
+  document.getElementById('webContactsTable').innerHTML = rows.length ? `
+    <thead><tr>
+      <th>Fecha</th><th>Tipo</th><th>Canal</th><th>Casa / página</th><th>Dispositivo</th><th>Contacto</th>
+    </tr></thead>
+    <tbody>
+      ${rows.map(c => {
+        const fd = new Date(c.fecha * 1000);
+        const fechaTxt = `${String(fd.getUTCDate()).padStart(2, '0')}/${String(fd.getUTCMonth() + 1).padStart(2, '0')} ${String(fd.getUTCHours()).padStart(2, '0')}:${String(fd.getUTCMinutes()).padStart(2, '0')}`;
+        // WhatsApp es solo un clic -- no hay nombre/email/celular (eso recién llega por chat),
+        // a diferencia de los formularios, que sí los piden.
+        const contacto = [c.nombre, c.email, c.celular].filter(Boolean).join(' · ')
+          || (c.tipo === 'WhatsApp' ? '<span class="no-data">solo clic, sin datos</span>' : '—');
+        return `<tr>
+          <td data-sort="${c.fecha}">${fechaTxt}</td>
+          <td data-sort="${c.tipo}">${WEB_CONTACT_TYPE_ICON[c.tipo] || ''} ${c.tipo}</td>
+          <td class="label-cell" data-sort="${c.canal}">${c.canal || '—'}</td>
+          <td class="label-cell" data-sort="${c.casa_pagina}">${c.casa_pagina || '—'}${c.motivo_monto ? `<span class="result-caption">${c.motivo_monto}</span>` : ''}</td>
+          <td data-sort="${c.dispositivo}">${c.dispositivo || '—'}</td>
+          <td data-sort="${c.nombre || c.email || c.celular || ''}">${contacto}</td>
+        </tr>`;
+      }).join('')}
+    </tbody>` : '<tbody><tr><td class="empty-note" style="border-bottom:none;">Sin conversiones de la web en este período.</td></tr></tbody>';
+  makeSortable('webContactsTable');
+}
+
+function renderWebAnalytics(r) {
+  const daily = filterWebDaily(r.start, r.end);
+  const totSessions = daily.reduce((s, x) => s + x.sessions, 0);
+  const totUsers = daily.reduce((s, x) => s + x.active_users, 0);
+  const totDuration = daily.reduce((s, x) => s + x.user_engagement_duration, 0);
+  const avgDuration = totSessions ? totDuration / totSessions : null;
+
+  document.getElementById('webAnalyticsKpis').innerHTML = `
+    <div class="kpi-card">
+      <p class="kpi-label">Sesiones</p>
+      <div class="kpi-value-row"><span class="kpi-value">${fmtInt(totSessions)}</span></div>
+    </div>
+    <div class="kpi-card">
+      <p class="kpi-label">Usuarios activos</p>
+      <div class="kpi-value-row"><span class="kpi-value">${fmtInt(totUsers)}</span></div>
+      <p class="kpi-sub">suma por día -- una misma persona que vuelve otro día se cuenta de nuevo</p>
+    </div>
+    <div class="kpi-card">
+      <p class="kpi-label">Tiempo promedio en el sitio</p>
+      <div class="kpi-value-row"><span class="kpi-value">${fmtDuration(avgDuration)}</span></div>
+      <p class="kpi-sub">por sesión, en el período</p>
+    </div>`;
+
+  const pages = filterWebPages(r.start, r.end);
+  const byPath = {};
+  for (const p of pages) {
+    const e = byPath[p.page_path] || { titleViews: {}, views: 0, sessions: 0, duration: 0 };
+    e.views += p.screen_page_views; e.sessions += p.sessions; e.duration += p.user_engagement_duration;
+    // Un mismo page_path puede traer más de un page_title en el histórico (ej. el sitio
+    // anterior en Framer, antes de la migración a Astro, pudo haber usado otro <title> para la
+    // misma URL) -- quedarse con "el último visto" mostraba títulos sueltos que no correspondían
+    // a esa página (visto en vivo: "/" con el título de la sección de notas). Se queda con el
+    // título que acumuló más vistas en el período, que es el que realmente representa esa página.
+    if (p.page_title) e.titleViews[p.page_title] = (e.titleViews[p.page_title] || 0) + p.screen_page_views;
+    byPath[p.page_path] = e;
+  }
+  const pageRows = Object.entries(byPath).sort((a, b) => b[1].views - a[1].views).slice(0, 15);
+  document.getElementById('webPagesTable').innerHTML = pageRows.length ? `
+    <thead><tr><th>Página</th><th>Vistas</th><th>Sesiones</th><th>Tiempo promedio</th></tr></thead>
+    <tbody>
+      ${pageRows.map(([path, e]) => {
+        const avg = e.sessions ? e.duration / e.sessions : null;
+        const titleEntries = Object.entries(e.titleViews).sort((a, b) => b[1] - a[1]);
+        const title = titleEntries.length ? titleEntries[0][0] : '';
+        return `<tr>
+          <td class="label-cell" data-sort="${title || path}">${title || path}<span class="result-caption">${path}</span></td>
+          <td data-sort="${e.views}">${fmtInt(e.views)}</td>
+          <td data-sort="${e.sessions}">${fmtInt(e.sessions)}</td>
+          <td data-sort="${avg ?? ''}">${fmtDuration(avg)}</td>
+        </tr>`;
+      }).join('')}
+    </tbody>` : '<tbody><tr><td class="empty-note" style="border-bottom:none;">Sin datos de analytics en este período.</td></tr></tbody>';
+  makeSortable('webPagesTable');
+}
+
+// Al igual que los gráficos de "Costos y Resultados", este NO usa el rango r del filtro de
+// fecha del header -- muestra siempre todo el historial disponible, por mes.
+function computeWebBucketMetrics(b) {
+  const sessions = filterWebDaily(b.start, b.end).reduce((s, x) => s + x.sessions, 0);
+  return { ...b, sessions };
+}
+
+function renderWebSessionsChart() {
+  if (!DATA.web_analytics_daily.length) {
+    document.getElementById('chartWebSessions').innerHTML = '<p class="chart-empty-note">Sin datos de Google Analytics todavía.</p>';
+    return;
+  }
+  const buckets = buildBuckets(minWebDataKey(), lastCompleteDayKey).map(computeWebBucketMetrics);
+  renderLineChart('chartWebSessions', buckets, b => b.sessions, fmtInt);
+}
+
 // ============ Tab "Costos y Resultados" ============
 
 // Siempre por mes calendario (pedido explícito del usuario) -- antes alternaba diario/semanal
@@ -1365,14 +1630,14 @@ function renderLineChart(containerId, buckets, getValue, fmt) {
     pathD += `${cmd} ${xScale(p.x).toFixed(1)} ${yScale(p.value).toFixed(1)} `;
   });
 
-  // Eje Y: versión compacta (ej. "$125k") — con el font-size grande que necesita el gráfico
-  // para leerse bien, el valor completo ($125.395) no entra en el margen izquierdo.
-  const fmtAxis = y => {
-    const abs = Math.abs(y);
-    if (abs >= 1000000) return '$' + (y / 1000000).toFixed(1).replace(/\.0$/, '') + 'M';
-    if (abs >= 1000) return '$' + Math.round(y / 1000) + 'k';
-    return fmt(y);
-  };
+  // Eje Y: versión compacta (ej. "$125k", o "2k" si fmt no es un formato de plata) — con el
+  // font-size grande que necesita el gráfico para leerse bien, el valor completo no entra en
+  // el margen izquierdo. compactAxisFmt (reutilizada de renderComboChart) decide solo si
+  // anteponer "$" mirando si fmt(0) ya lo trae -- antes esto SIEMPRE anteponía "$", lo cual
+  // estaba bien mientras renderLineChart solo se usaba para costos (fmtARS), pero rompía
+  // cualquier métrica en cantidad simple (ej. sesiones de GA4, fmtInt) mostrando "$2k" donde
+  // debía decir "2k".
+  const fmtAxis = y => compactAxisFmt(y, fmt);
   const gridLines = [0, 0.5, 1].map(f => {
     const y = minY + (maxY - minY) * f;
     const yy = yScale(y).toFixed(1);
@@ -2049,6 +2314,10 @@ function render(rangeKeyOrRange) {
 
   renderInvestmentTable(buckets);
   renderRecommendations(computeRecommendations(r, curLeads, curMeta, curAgg, prevAgg, prevMeta));
+
+  // ---- Tab "Web": conversiones de coscor.life + analytics GA4 -- mismo rango r de arriba ----
+  renderWebContacts(r);
+  renderWebAnalytics(r);
 }
 
 const FILTERS = [
@@ -2089,6 +2358,7 @@ document.querySelectorAll('.tab-btn').forEach(btn => btn.addEventListener('click
 
 render('allTime');
 renderCalendar();
+renderWebSessionsChart();
 """
 
 html = (HTML_TEMPLATE
