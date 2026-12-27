@@ -590,6 +590,10 @@ function syncMetaDaily() {
 // calcula en Python).
 function doPost(e) {
   const body = JSON.parse(e.postData.contents || '{}');
+  // Netlify a veces manda el mismo envío dos veces (visto en vivo el 27/12: 2 filas
+  // idénticas para un solo clic de WhatsApp, mismo milisegundo). body.id es el id único
+  // del envío que manda Netlify -- si ya lo vimos en la última hora, lo ignoramos.
+  if (body.id && yaVistoWebhook_(body.id)) return ContentService.createTextOutput('duplicado, ignorado');
   const form = body.form_name || (body.data && body.data['form-name']) || '';
   const d = body.data || {};
   const fecha = body.created_at ? new Date(body.created_at) : new Date();
@@ -621,6 +625,18 @@ function doPost(e) {
   const sheet = webContactosHoja_();
   sheet.appendRow(row);
   return ContentService.createTextOutput('ok');
+}
+
+// true si este id de envío de Netlify ya se procesó en la última hora (y lo marca como
+// visto para la próxima vez). CacheService es compartido por todas las ejecuciones del
+// script, así que funciona aunque las dos entregas del webhook lleguen en instancias
+// distintas (lo normal, al ser invocaciones HTTP separadas).
+function yaVistoWebhook_(id) {
+  const cache = CacheService.getScriptCache();
+  const clave = 'wh_' + id;
+  if (cache.get(clave)) return true;
+  cache.put(clave, '1', 3600); // 1 hora
+  return false;
 }
 
 function webContactosHoja_() {
