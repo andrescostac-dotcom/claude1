@@ -1,22 +1,43 @@
 /**
- * CosCor — Sync Meta Ads + Kommo CRM into this Sheet, daily.
+ * CosCor — Sync Meta Ads + Kommo CRM + Google Analytics (GA4) into this Sheet,
+ * diario, y recibe por webhook cada conversión de la web (WhatsApp/email/
+ * formularios de coscor.life).
  *
  * SETUP (hacer una sola vez):
  * 1. En este Sheet: Extensiones > Apps Script.
  * 2. Borrar el contenido de Code.gs y pegar este archivo completo.
  * 3. Ir a "Configuración del proyecto" (ícono de engranaje, panel izquierdo) >
- *    "Propiedades del script" > agregar estas 4 propiedades:
+ *    "Propiedades del script" > agregar estas propiedades:
  *      META_ACCESS_TOKEN     -> el token de Meta
  *      META_AD_ACCOUNT_ID    -> act_2636529573412003
  *      KOMMO_SUBDOMAIN       -> infocoscorlife.kommo.com
  *      KOMMO_ACCESS_TOKEN    -> el token de Kommo
- * 4. En el editor, seleccionar la función "setup" en el dropdown de arriba y
+ *      GA4_PROPERTY_ID       -> el ID numérico de la propiedad GA4 de coscor.life
+ *                               (Google Analytics > Administrar > Configuración
+ *                               de la propiedad > "ID de la propiedad" — NO es el
+ *                               G-XXXX, es un número, ej. 123456789). La cuenta de
+ *                               Google que corre este script necesita acceso de
+ *                               Viewer a esa propiedad (Administrar > Acceso a la
+ *                               propiedad).
+ * 4. En el editor, panel izquierdo "Servicios" (ícono +) > agregar "Analytics
+ *    Data API" (deja el identificador "AnalyticsData"). Si pide habilitarla
+ *    también en el proyecto de Google Cloud, seguir el link que da y habilitarla
+ *    ahí también.
+ * 5. En el editor, seleccionar la función "setup" en el dropdown de arriba y
  *    apretar "Ejecutar". Va a pedir autorización (Google avisa que es un script
  *    no verificado — es normal para scripts propios, click en "Avanzado" >
  *    "Ir a [nombre del proyecto] (no seguro)" > Permitir).
  *    Esto corre la primera sincronización Y deja instalado el disparador diario.
- * 5. Listo. Todos los días a la hora elegida (ver DAILY_HOUR abajo) se va a
- *    actualizar solo. Para forzar una actualización manual, ejecutar "syncAll".
+ * 6. Para recibir las conversiones de la web: Implementar > Nueva implementación >
+ *    tipo "Aplicación web" > Ejecutar como: Yo > Quién tiene acceso: Cualquier
+ *    usuario > Implementar > Autorizar > copiar la URL (termina en /exec).
+ *    En Netlify (proyecto coscor): Project configuration > Notifications >
+ *    Emails and webhooks > Form submission notifications > Add notification >
+ *    Outgoing webhook > Event: New form submission > URL: la URL de arriba >
+ *    Form: Any form > Save.
+ * 7. Listo. Todos los días a la hora elegida (ver DAILY_HOUR abajo) Kommo/Meta/GA4
+ *    se actualizan solos, y cada conversión de la web llega apenas pasa. Para
+ *    forzar una actualización manual, ejecutar "syncAll".
  */
 
 const DAILY_HOUR = 8; // hora (0-23, horario de Argentina) a la que corre la sincronización diaria
@@ -32,6 +53,11 @@ const ADSET_TO_DEV = { 'FAMILIA_CH': 'Chubut', 'FAMILIA_SI': 'Simón Iriondo', '
 // histórico posible, calculado siempre relativo a "hoy" para que nunca se pase del límite
 // (a diferencia de una fecha fija, que eventualmente lo superaría con el paso del tiempo).
 const META_MONTHS_BACK = 36;
+// Analogía con META_MONTHS_BACK: GA4 Data API no tiene el límite de 37 meses de Meta, pero
+// las métricas agregadas estándar (sessions, pageviews, etc. -- a diferencia de exploraciones
+// a nivel de usuario/evento) no están sujetas al período de retención de datos configurado en
+// la propiedad, así que 24 meses es un margen cómodo sin motivo para acotarlo más.
+const GA4_MONTHS_BACK = 24;
 
 function props() { return PropertiesService.getScriptProperties(); }
 
@@ -87,6 +113,7 @@ function installDailyTrigger() {
 function syncAll() {
   syncKommoLeads();
   syncMetaDaily();
+  syncWebAnalytics();
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const meta = ss.getSheetByName('Meta') || ss.insertSheet('Meta');
   meta.getRange('A1').setValue('Última actualización');
@@ -549,4 +576,155 @@ function syncMetaDaily() {
   sheet.clear();
   sheet.appendRow(['date', 'campaign_name', 'adset_name', 'objective', 'status', 'spend', 'impressions', 'reach', 'clicks', 'link_clicks', 'conversations', 'post_engagement']);
   if (rows.length) sheet.getRange(2, 1, rows.length, rows[0].length).setValues(rows);
+}
+
+// ============================================================================
+// Conversiones de la web (coscor.life): WhatsApp, email, formularios.
+// ============================================================================
+// Recibe el webhook de "New form submission" de Netlify (ver paso 6 del setup,
+// arriba) por cada envío de los formularios "contacto", "inversores" y el
+// formulario oculto "whatsapp" (que Analytics.astro dispara en cada clic a
+// WhatsApp -- ver coscor/src/components/Analytics.astro). Una fila por
+// conversión, para que build_dashboard.py arme la sección de conversiones web
+// igual que ya hace con Leads/MetaDaily (datos crudos acá, todo lo derivado se
+// calcula en Python).
+function doPost(e) {
+  const body = JSON.parse(e.postData.contents || '{}');
+  const form = body.form_name || (body.data && body.data['form-name']) || '';
+  const d = body.data || {};
+  const fecha = body.created_at ? new Date(body.created_at) : new Date();
+
+  const tipo = form === 'whatsapp' ? 'WhatsApp' : form === 'inversores' ? 'Formulario inversores' : form === 'contacto' ? 'Formulario contacto' : form;
+  const origenVisita = d.de_donde_vino || d.fuente || '';
+  const origenPrimera = d.primera_vez_que_entro || d.primera_fuente || '';
+  const recorrido = d.recorrido || d.paginas_visitadas || '';
+
+  const row = [
+    fecha,
+    tipo,
+    webContactosCasa_(d),
+    webContactosCanal_(origenVisita),
+    webContactosCampana_(origenVisita),
+    origenPrimera === 'Es su primera visita' ? 'Esta misma visita' : webContactosCanal_(origenPrimera),
+    d.boton || '',
+    (recorrido.match(/^\d+\)/gm) || []).length || 0,
+    d.dispositivo || webContactosDispositivo_(d.user_agent),
+    d.nombre || '',
+    d.email || '',
+    d.celular || '',
+    d.motivo || d.monto || '',
+    d.mensaje || '',
+    recorrido,
+    d.pagina_donde_toco || d.pagina || '',
+  ];
+
+  const sheet = webContactosHoja_();
+  sheet.appendRow(row);
+  return ContentService.createTextOutput('ok');
+}
+
+function webContactosHoja_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Contactos web') || ss.insertSheet('Contactos web');
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow(['fecha', 'tipo', 'casa_pagina', 'canal', 'campana', 'primera_visita', 'boton', 'paginas_vistas', 'dispositivo', 'nombre', 'email', 'celular', 'motivo_monto', 'mensaje', 'recorrido', 'link_pagina']);
+  }
+  return sheet;
+}
+
+// "Caseros — Casa en Olivos" (WhatsApp, viene adentro de "resumen") o la casa/página del formulario.
+function webContactosCasa_(d) {
+  if (d.resumen) { const m = d.resumen.match(/en "([^"]+)"/); if (m) return m[1]; }
+  return d.propiedad || d.pagina || '';
+}
+// Primera línea del texto de origen, sin la fecha ni la campaña: "Instagram · link en la bio".
+function webContactosCanal_(t) {
+  return String(t || '').split('\n')[0].replace(/\s*\(\d{2}\/\d{2}\/\d{4}\)\s*$/, '').replace(/ · campaña "[^"]*"/, '').trim();
+}
+function webContactosCampana_(t) {
+  const m = String(t || '').match(/campaña "([^"]+)"/);
+  return m ? m[1] : '';
+}
+function webContactosDispositivo_(ua) {
+  return /Mobi|Android|iPhone/i.test(ua || '') ? 'Celular' : ua ? 'Computadora' : '';
+}
+
+// ============================================================================
+// Analytics de la web (GA4): tiempo en sitio y páginas más visitadas.
+// ============================================================================
+// Requiere el Servicio avanzado "Analytics Data API" habilitado (ver paso 4 del
+// setup) y la propiedad de script GA4_PROPERTY_ID. Trae datos crudos por día
+// (y por página) -- build_dashboard.py calcula promedios/rankings por período,
+// igual que con Leads/MetaDaily.
+function syncWebAnalytics() {
+  const propertyId = props().getProperty('GA4_PROPERTY_ID');
+  if (!propertyId) { Logger.log('GA4_PROPERTY_ID no configurado -- salteando syncWebAnalytics()'); return; }
+  const property = 'properties/' + propertyId;
+
+  const since = new Date();
+  since.setMonth(since.getMonth() - GA4_MONTHS_BACK);
+  const until = new Date();
+  const fmt = d => Utilities.formatDate(d, 'America/Argentina/Buenos_Aires', 'yyyy-MM-dd');
+  const dateRanges = [{ startDate: fmt(since), endDate: fmt(until) }];
+
+  // Reporte 1: totales por día (para el gráfico de tendencia y el promedio de tiempo en sitio).
+  const daily = ga4Report_(property, dateRanges, [{ name: 'date' }],
+    [{ name: 'sessions' }, { name: 'activeUsers' }, { name: 'engagedSessions' }, { name: 'userEngagementDuration' }]);
+  const dailyRows = daily.map(r => [
+    ga4Fecha_(r.dims[0]),
+    Number(r.mets[0]) || 0,
+    Number(r.mets[1]) || 0,
+    Number(r.mets[2]) || 0,
+    Number(r.mets[3]) || 0,
+  ]);
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const hojaDiaria = ss.getSheetByName('WebAnalyticsDaily') || ss.insertSheet('WebAnalyticsDaily');
+  hojaDiaria.clear();
+  hojaDiaria.appendRow(['date', 'sessions', 'active_users', 'engaged_sessions', 'user_engagement_duration']);
+  if (dailyRows.length) hojaDiaria.getRange(2, 1, dailyRows.length, dailyRows[0].length).setValues(dailyRows);
+
+  // Reporte 2: por día y página (para el ranking de páginas más visitadas por período).
+  const pages = ga4Report_(property, dateRanges, [{ name: 'date' }, { name: 'pagePath' }, { name: 'pageTitle' }],
+    [{ name: 'screenPageViews' }, { name: 'sessions' }, { name: 'userEngagementDuration' }]);
+  const pageRows = pages.map(r => [
+    ga4Fecha_(r.dims[0]),
+    r.dims[1],
+    r.dims[2],
+    Number(r.mets[0]) || 0,
+    Number(r.mets[1]) || 0,
+    Number(r.mets[2]) || 0,
+  ]);
+  const hojaPaginas = ss.getSheetByName('WebAnalyticsPages') || ss.insertSheet('WebAnalyticsPages');
+  hojaPaginas.clear();
+  hojaPaginas.appendRow(['date', 'page_path', 'page_title', 'screen_page_views', 'sessions', 'user_engagement_duration']);
+  if (pageRows.length) hojaPaginas.getRange(2, 1, pageRows.length, pageRows[0].length).setValues(pageRows);
+}
+
+// Pide un reporte a la Analytics Data API (Servicio avanzado "AnalyticsData") y devuelve las
+// filas ya separadas en { dims: [...], mets: [...] } -- paginando de a 100.000 filas (el límite
+// de la API) por si algún día hace falta.
+function ga4Report_(property, dateRanges, dimensions, metrics) {
+  const rows = [];
+  let offset = 0;
+  const limit = 100000;
+  while (true) {
+    const resp = AnalyticsData.Properties.runReport({ dateRanges, dimensions, metrics, limit, offset }, property);
+    const batch = resp.rows || [];
+    for (const r of batch) {
+      rows.push({
+        dims: (r.dimensionValues || []).map(v => v.value),
+        mets: (r.metricValues || []).map(v => v.value),
+      });
+    }
+    if (batch.length < limit) break;
+    offset += limit;
+  }
+  return rows;
+}
+
+// GA4 devuelve la dimensión "date" como "YYYYMMDD" (string) -- la convertimos a Date.
+function ga4Fecha_(yyyymmdd) {
+  const s = String(yyyymmdd || '');
+  if (!/^\d{8}$/.test(s)) return '';
+  return new Date(Number(s.slice(0, 4)), Number(s.slice(4, 6)) - 1, Number(s.slice(6, 8)));
 }
