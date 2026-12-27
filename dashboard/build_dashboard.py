@@ -837,7 +837,7 @@ __CSS__
 
     <div class="panel wide-panel">
       <h2>Conversión por casa</h2>
-      <p class="panel-sub">Según el período elegido arriba · visitas a la ficha de la casa, contactos generados (WhatsApp o formulario) y tasa de conversión -- para priorizar qué casas atraen tráfico pero no convierten vs. cuáles sí convierten</p>
+      <p class="panel-sub">Según el período elegido arriba · visitas a la ficha de la casa, contactos generados (por tipo y por canal de dónde vinieron) y tasa de conversión -- para priorizar qué casas atraen tráfico pero no convierten vs. cuáles sí convierten</p>
       <div class="table-scroll"><table class="data-table" id="webHousesTable"></table></div>
     </div>
 
@@ -1626,12 +1626,41 @@ function renderWebHouses(r, extendToday) {
     byPath[p.page_path] = e;
   }
 
+  // Por casa, además del total de contactos, cuántos fueron de cada tipo (WhatsApp/formulario)
+  // y de qué canal/fuente vinieron -- para que el gerente de marketing vea de un vistazo no solo
+  // CUÁNTO convierte cada casa sino CÓMO (por qué vía) y DE DÓNDE viene ese contacto.
   const contactsByPath = {};
   const contactsByCasaSinPath = {};
+  function sumarContacto_(bucket, c) {
+    const e = bucket.e;
+    e.total++;
+    e.porTipo[c.tipo] = (e.porTipo[c.tipo] || 0) + 1;
+    const canal = c.canal || 'Sin datos';
+    e.porCanal[canal] = (e.porCanal[canal] || 0) + 1;
+  }
   for (const c of filterWebContacts(r.start, contactsEnd)) {
     const path = pathFromUrl(c.link_pagina);
-    if (path && /^\/properties\/./.test(path)) contactsByPath[path] = (contactsByPath[path] || 0) + 1;
-    else if (c.casa_pagina) contactsByCasaSinPath[c.casa_pagina] = (contactsByCasaSinPath[c.casa_pagina] || 0) + 1;
+    if (path && /^\/properties\/./.test(path)) {
+      const e = contactsByPath[path] || { total: 0, porTipo: {}, porCanal: {} };
+      sumarContacto_({ e }, c);
+      contactsByPath[path] = e;
+    } else if (c.casa_pagina) {
+      const e = contactsByCasaSinPath[c.casa_pagina] || { total: 0, porTipo: {}, porCanal: {} };
+      sumarContacto_({ e }, c);
+      contactsByCasaSinPath[c.casa_pagina] = e;
+    }
+  }
+  // "💬 2 · ✉️ 1", igual que en renderWebChannels.
+  function porTipoTxt_(porTipo) {
+    return WEB_CONTACT_TYPE_ORDER
+      .concat(Object.keys(porTipo).filter(t => !WEB_CONTACT_TYPE_ORDER.includes(t)))
+      .filter(t => porTipo[t])
+      .map(t => `${WEB_CONTACT_TYPE_ICON[t] || '📩'} ${porTipo[t]}`)
+      .join(' · ');
+  }
+  // "Instagram 2 · Directo 1", de mayor a menor -- compacto para no saturar la tabla.
+  function porCanalTxt_(porCanal) {
+    return Object.entries(porCanal).sort((a, b) => b[1] - a[1]).map(([canal, n]) => `${canal} ${n}`).join(' · ');
   }
 
   const rows = [];
@@ -1640,22 +1669,31 @@ function renderWebHouses(r, extendToday) {
     const titleEntries = Object.entries(e.titleViews).sort((a, b) => b[1] - a[1]);
     const title = titleEntries.length ? titleEntries[0][0] : path;
     seenTitles.add(title);
-    const contactos = contactsByPath[path] || 0;
-    rows.push({ title, path, visitas: e.views, contactos, conv: e.views ? contactos / e.views * 100 : null });
+    const cc = contactsByPath[path];
+    const contactos = cc ? cc.total : 0;
+    rows.push({
+      title, path, visitas: e.views, contactos, conv: e.views ? contactos / e.views * 100 : null,
+      porTipo: cc ? porTipoTxt_(cc.porTipo) : '', porCanal: cc ? porCanalTxt_(cc.porCanal) : '',
+    });
   }
-  for (const [casa, n] of Object.entries(contactsByCasaSinPath)) {
+  for (const [casa, cc] of Object.entries(contactsByCasaSinPath)) {
     if (seenTitles.has(casa)) continue; // ya contada arriba bajo el mismo nombre
-    rows.push({ title: casa, path: '', visitas: 0, contactos: n, conv: null });
+    rows.push({
+      title: casa, path: '', visitas: 0, contactos: cc.total, conv: null,
+      porTipo: porTipoTxt_(cc.porTipo), porCanal: porCanalTxt_(cc.porCanal),
+    });
   }
   rows.sort((a, b) => (b.conv ?? -1) - (a.conv ?? -1) || b.contactos - a.contactos);
 
   document.getElementById('webHousesTable').innerHTML = rows.length ? `
-    <thead><tr><th>Casa</th><th>Visitas</th><th>Contactos</th><th>Conversión</th></tr></thead>
+    <thead><tr><th>Casa</th><th>Visitas</th><th>Contactos</th><th>Por tipo</th><th>Por canal</th><th>Conversión</th></tr></thead>
     <tbody>
       ${rows.map(h => `<tr>
         <td class="label-cell" data-sort="${h.title}">${h.title}${h.path ? `<span class="result-caption">${h.path}</span>` : ''}</td>
         <td data-sort="${h.visitas}">${fmtInt(h.visitas)}</td>
         <td data-sort="${h.contactos}">${fmtInt(h.contactos)}</td>
+        <td class="label-cell" data-sort="${h.porTipo}">${h.porTipo || '—'}</td>
+        <td class="label-cell" data-sort="${h.porCanal}">${h.porCanal || '—'}</td>
         <td data-sort="${h.conv ?? -1}">${h.conv == null ? '—' : h.conv.toFixed(2) + '%'}</td>
       </tr>`).join('')}
     </tbody>` : '<tbody><tr><td class="empty-note" style="border-bottom:none;">Sin datos de casas en este período.</td></tr></tbody>';
